@@ -1,0 +1,152 @@
+# ============================================================
+# Chest X-ray multi-label competition - baseline configuration
+# All paths are relative to the project root unless absolute.
+# ============================================================
+
+project:
+  name: chest_xray_multilabel
+  seed: 42
+  num_workers: 8
+
+data:
+  root: ../data/cxr_first
+  splits:
+    train: train
+    valid: valid
+    test: test
+  # CSV files are expected as <root>/<split>.csv
+  csv_pattern: "{split}.csv"
+  # Optional audit index (adds duplicate groups and precomputed labels).
+  index_csv: ../outputs/audit/tables/image_index.csv
+  # Image path: <root>/<split>/<Subject_id>/<Study_id>/<Dicom_id>.<ext>
+  image_path_template: "{root}/{split}/{subject_id}/{study_id}/{dicom_id}{ext}"
+  image_extensions: [".jpg", ".jpeg", ".png"]
+  id_columns: [Dicom_id, Subject_id, Study_id]
+  label_column: Predict_class
+  label_separator: ";"
+  labeled_splits: [train, valid]
+  view_vocab:
+    AP: 0
+    PA: 1
+    LATERAL: 2
+    LL: 3
+    UNKNOWN: 4
+  num_classes: 10
+  class_ids: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+  # Official mapping from the organizer's class table.
+  class_names:
+    - Enlarged Cardiomediastinum
+    - Pneumothorax
+    - Consolidation
+    - Pneumonia
+    - Edema
+    - Cardiomegaly
+    - Atelectasis
+    - Lung Opacity
+    - Pleural Effusion
+    - No Finding
+  class_names_zh:
+    - 纵隔心影增大
+    - 气胸
+    - 肺部实变
+    - 肺炎
+    - 肺水肿
+    - 心影扩大
+    - 肺不张
+    - 肺部阴影
+    - 胸腔积液
+    - 无异常发现
+  # Class 10 is observed only in exclusive form; verified by the audit.
+  no_finding_id: 10
+  # Extra tokens that should be treated as "uncertain" rather than negative.
+  uncertain_tokens: ["-1", "none", "None", "nan", ""]
+
+preprocess:
+  image_size: 320
+  resize_mode: letterbox        # keep full anatomy, no aggressive crop
+  grayscale_to_rgb: true
+  pad_value: 0
+  normalize_mode: dataset       # dataset | imagenet
+  mean: [0.485, 0.456, 0.406]
+  std: [0.229, 0.224, 0.225]
+  # Statistics sampled from 3,000 training images (0-1 grayscale).
+  dataset_mean: [0.4718, 0.4718, 0.4718]
+  dataset_std: [0.3032, 0.3032, 0.3032]
+
+augment:
+  rotation_deg: 7
+  translate_pct: 0.03
+  scale_range: [0.95, 1.05]
+  brightness_limit: 0.15
+  contrast_limit: 0.15
+  noise_std: 0.02
+  p_rotate: 0.4
+  p_affine: 0.4
+  p_brightness: 0.5
+  p_noise: 0.2
+
+dataloader:
+  batch_size: 16
+  study_batch_size: 8
+  num_workers: 8
+  pin_memory: true
+  persistent_workers: true
+  drop_last: true
+  dedupe_train_images: true
+  dedupe_eval_images: false
+  # "" | view_balanced: equalise (AP/PA/other x No-Finding) strata.
+  sampler: ""
+  view_balance_max_ratio: 10.0
+
+audit:
+  output_dir: ../outputs/audit
+  # all | sample | none
+  image_scan: all
+  image_scan_sample_per_split: 3000
+  image_scan_workers: 16
+  corrupt_check_sample_per_split: 1500
+  duplicate_scan: true
+  fingerprint_bytes: 65536
+  sample_grid_images: 10
+  top_n_errors: 30
+  # Counts stated in the competition description; mismatches are warnings.
+  expected_counts:
+    train: {studies: 18513, images: 30344}
+    valid: {studies: 859, images: 1422}
+    test: {studies: 1414, images: 2218}
+
+train:
+  backbone: efficientnet_b0
+  # ImageNet weights require organizer approval; random init is the compliant default.
+  pretrained: false
+  dropout: 0.2
+  epochs: 30
+  lr: 0.001
+  weight_decay: 0.0001
+  amp: true
+  grad_clip_norm: 5.0
+  patience: 8
+  min_delta: 0.0001
+  min_lr_ratio: 0.01
+  # Concatenate a learned ViewPosition embedding to the pooled features.
+  view_conditioning: false
+  view_dim: 16
+  output_dir: ../experiments
+  # Validation aggregation across images of one study: mean | max
+  eval_fusion: mean
+  max_images_per_study: 8
+  # Print a progress line every N training batches.
+  log_interval: 50
+
+loss:
+  # bce | weighted_bce | asl
+  name: bce
+  weight_clip: [0.1, 10.0]
+  max_pos_weight: 10.0
+  asl:
+    gamma_pos: 0.0
+    gamma_neg: 4.0
+    clip: 0.05
+
+metrics:
+  threshold: 0.5

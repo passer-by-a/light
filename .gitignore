@@ -1,0 +1,17 @@
+__pycache__/
+*.py[cod]
+*.pth
+*.safetensors
+*.onnx
+*.engine
+engines/
+data/
+experiments/
+experiments_archive/
+outputs/
+pictures_100/
+pictures_5/
+newpretrain_models/
+submission.csv
+*.csv
+.ipynb_checkpoints/

@@ -1,0 +1,161 @@
+project:
+  name: chest_xray_multilabel
+  seed: 42
+  num_workers: 8
+data:
+  root: ../data/cxr_first
+  splits:
+    train: train
+    valid: valid
+    test: test
+  csv_pattern: '{split}.csv'
+  index_csv: ../outputs/audit/tables/image_index.csv
+  image_path_template: '{root}/{split}/{subject_id}/{study_id}/{dicom_id}{ext}'
+  image_extensions:
+  - .jpg
+  - .jpeg
+  - .png
+  id_columns:
+  - Dicom_id
+  - Subject_id
+  - Study_id
+  label_column: Predict_class
+  label_separator: ;
+  labeled_splits:
+  - train
+  - valid
+  view_vocab:
+    AP: 0
+    PA: 1
+    LATERAL: 2
+    LL: 3
+    UNKNOWN: 4
+  num_classes: 10
+  class_ids:
+  - 1
+  - 2
+  - 3
+  - 4
+  - 5
+  - 6
+  - 7
+  - 8
+  - 9
+  - 10
+  class_names:
+  - Enlarged Cardiomediastinum
+  - Pneumothorax
+  - Consolidation
+  - Pneumonia
+  - Edema
+  - Cardiomegaly
+  - Atelectasis
+  - Lung Opacity
+  - Pleural Effusion
+  - No Finding
+  class_names_zh:
+  - 纵隔心影增大
+  - 气胸
+  - 肺部实变
+  - 肺炎
+  - 肺水肿
+  - 心影扩大
+  - 肺不张
+  - 肺部阴影
+  - 胸腔积液
+  - 无异常发现
+  no_finding_id: 10
+  uncertain_tokens:
+  - '-1'
+  - none
+  - None
+  - nan
+  - ''
+preprocess:
+  image_size: 320
+  resize_mode: letterbox
+  grayscale_to_rgb: true
+  pad_value: 0
+  normalize_mode: imagenet
+  mean:
+  - 0.485
+  - 0.456
+  - 0.406
+  std:
+  - 0.229
+  - 0.224
+  - 0.225
+  dataset_mean:
+  - 0.4718
+  - 0.4718
+  - 0.4718
+  dataset_std:
+  - 0.3032
+  - 0.3032
+  - 0.3032
+augment:
+  rotation_deg: 7
+  translate_pct: 0.03
+  scale_range:
+  - 0.95
+  - 1.05
+  brightness_limit: 0.15
+  contrast_limit: 0.15
+  noise_std: 0.02
+  p_rotate: 0.4
+  p_affine: 0.4
+  p_brightness: 0.5
+  p_noise: 0.2
+  random_erasing_p: 0.25
+  random_erasing_holes:
+  - 2
+  - 4
+  random_erasing_scale:
+  - 0.05
+  - 0.12
+dataloader:
+  batch_size: 16
+  study_batch_size: 4
+  num_workers: 5
+  pin_memory: true
+  persistent_workers: true
+  drop_last: true
+  dedupe_train_images: true
+  dedupe_eval_images: false
+  sampler: ''
+audit:
+  output_dir: ../outputs/audit
+  image_scan: all
+train:
+  backbone: timm:tf_efficientnetv2_m.in21k_ft_in1k
+  pretrained: true
+  dropout: 0.4
+  epochs: 6
+  lr: 0.0001
+  weight_decay: 0.001
+  amp: true
+  grad_clip_norm: 5.0
+  patience: 4
+  min_delta: 0.0001
+  min_lr_ratio: 0.01
+  ema: true
+  ema_decay: 0.999
+  view_conditioning: false
+  view_dim: 16
+  output_dir: ../experiments
+  eval_fusion: mean
+  max_images_per_study: 8
+  log_interval: 50
+loss:
+  name: bce
+  label_smoothing: 0.05
+  weight_clip:
+  - 0.1
+  - 10.0
+  max_pos_weight: 10.0
+  asl:
+    gamma_pos: 0.0
+    gamma_neg: 4.0
+    clip: 0.05
+metrics:
+  threshold: 0.5
