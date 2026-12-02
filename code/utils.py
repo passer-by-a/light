@@ -728,8 +728,13 @@ def compute_group_metrics(
     class_ids: Sequence[int],
     threshold: float = 0.5,
     valid_mask: Optional[np.ndarray] = None,
+    exclude_ids: Sequence[int] = (),
 ) -> Dict[str, Dict[str, Any]]:
-    """Per-group metrics, e.g. by ViewPosition composition."""
+    """Per-group metrics, e.g. by ViewPosition composition.
+
+    ``exclude_ids`` must match the overall scorer (class 10 excluded), otherwise
+    group scores mix in a class the national metric does not rank.
+    """
     groups = np.asarray(groups, dtype=object)
     out: Dict[str, Dict[str, Any]] = {}
     for group in sorted({str(g) for g in groups.tolist()}):
@@ -742,6 +747,7 @@ def compute_group_metrics(
             class_ids,
             threshold=threshold,
             valid_mask=valid_mask[mask] if valid_mask is not None else None,
+            exclude_ids=exclude_ids,
         )
         out[group]["n_samples"] = int(mask.sum())
     return out
@@ -2179,6 +2185,7 @@ class Trainer:
         metrics["groups"] = compute_group_metrics(
             y_true, y_prob, group, self.class_ids,
             threshold=self.threshold, valid_mask=valid_mask,
+            exclude_ids=exclude_ids,
         )
 
         return {
