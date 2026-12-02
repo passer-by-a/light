@@ -9,7 +9,7 @@ data:
     valid: valid
     test: test
   csv_pattern: '{split}.csv'
-  index_csv: ../outputs/audit/tables/image_index.csv
+  index_csv: ../outputs/audit/tables/image_index_guosai.csv
   image_path_template: '{root}/{split}/{subject_id}/{study_id}/{dicom_id}{ext}'
   image_extensions:
   - .jpg
@@ -71,8 +71,13 @@ data:
   - None
   - nan
   - ''
+  split_pools:
+    train:
+    - train
+    valid:
+    - valid
 preprocess:
-  image_size: 384
+  image_size: 320
   resize_mode: letterbox
   grayscale_to_rgb: true
   pad_value: 0

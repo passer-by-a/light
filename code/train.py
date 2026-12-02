@@ -161,9 +161,11 @@ def main() -> int:
     print("=" * 72)
     print(f"experiment : {summary['experiment_dir']}")
     print(f"best epoch : {summary['best_epoch']}")
-    print(f"macro-AUC  : {summary['best_macro_auc']}")
+    print(f"score      : {summary['best_macro_auc']}")
     best = summary.get("best_metrics") or {}
-    print(f"macro-F1   : {best.get('macro_f1')}")
+    print(f"AUC        : {best.get('macro_auc')}")
+    print(f"PR-AUC     : {best.get('macro_pr_auc')}")
+    print(f"weightedF1 : {best.get('weighted_f1')}")
     print(f"classes    : {json.dumps(best.get('auc', {}), ensure_ascii=False)}")
     print("-" * 72)
     return 0

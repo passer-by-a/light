@@ -26,7 +26,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 import yaml
-from sklearn.metrics import roc_auc_score
+from sklearn.metrics import average_precision_score, roc_auc_score
 from PIL import Image
 from torch.utils.data import DataLoader, Dataset, WeightedRandomSampler
 
@@ -605,6 +605,13 @@ def _safe_auc(y_true: np.ndarray, y_score: np.ndarray) -> Optional[float]:
     return float(roc_auc_score(y_true, y_score))
 
 
+def _safe_pr_auc(y_true: np.ndarray, y_score: np.ndarray) -> Optional[float]:
+    """Non-interpolated average precision, or None without both classes."""
+    if len(np.unique(y_true)) < 2:
+        return None
+    return float(average_precision_score(y_true, y_score))
+
+
 def _prf(y_true: np.ndarray, y_pred: np.ndarray) -> Tuple[float, float, float]:
     tp = float(np.sum((y_true == 1) & (y_pred == 1)))
     fp = float(np.sum((y_true == 0) & (y_pred == 1)))
@@ -624,8 +631,14 @@ def compute_metrics(
     class_ids: Sequence[int],
     threshold: float = 0.5,
     valid_mask: Optional[np.ndarray] = None,
+    exclude_ids: Sequence[int] = (),
 ) -> Dict[str, Any]:
-    """Per-class AUC/F1 and macro averages at study level."""
+    """Per-class AUC/F1/PR-AUC and macro averages at study level.
+
+    ``exclude_ids`` are dropped from the official averages (the competition
+    leaves the no-finding class out of both the AUC/PR-AUC combination and the
+    support-weighted F1).
+    """
     y_true = np.asarray(y_true)
     y_prob = np.asarray(y_prob)
     if y_true.shape != y_prob.shape:
@@ -637,12 +650,15 @@ def compute_metrics(
         if valid_mask.shape != y_true.shape:
             raise ValueError("valid_mask shape mismatch")
 
+    excluded = {int(c) for c in exclude_ids}
     auc: Dict[str, Optional[float]] = {}
+    pr_auc: Dict[str, Optional[float]] = {}
     precision: Dict[str, float] = {}
     recall: Dict[str, float] = {}
     f1: Dict[str, float] = {}
     support: Dict[str, int] = {}
     defined_aucs: List[float] = []
+    defined_prs: List[float] = []
 
     for i, c in enumerate(class_ids):
         if valid_mask is None:
@@ -653,8 +669,13 @@ def compute_metrics(
 
         value = _safe_auc(yt, yp)
         auc[str(c)] = value
-        if value is not None:
-            defined_aucs.append(value)
+        pr_value = _safe_pr_auc(yt, yp)
+        pr_auc[str(c)] = pr_value
+        if int(c) not in excluded:
+            if value is not None:
+                defined_aucs.append(value)
+            if pr_value is not None:
+                defined_prs.append(pr_value)
 
         p, r, f = _prf(yt, (yp >= threshold).astype(int))
         precision[str(c)] = p
@@ -663,12 +684,32 @@ def compute_metrics(
         support[str(c)] = int(np.sum(yt == 1))
 
     macro_auc = float(np.mean(defined_aucs)) if defined_aucs else None
+    macro_pr_auc = float(np.mean(defined_prs)) if defined_prs else None
+    combined = None
+    if macro_auc is not None and macro_pr_auc is not None:
+        combined = 0.5 * (macro_auc + macro_pr_auc)
+
+    official_f1 = [f1[str(c)] for c in class_ids if int(c) not in excluded]
+    official_support = [support[str(c)] for c in class_ids if int(c) not in excluded]
+    total_support = float(sum(official_support))
+    if total_support > 0:
+        weighted_f1 = float(
+            sum(f * n for f, n in zip(official_f1, official_support)) / total_support
+        )
+    else:
+        weighted_f1 = None
+
     return {
         "macro_auc": macro_auc,
+        "macro_pr_auc": macro_pr_auc,
+        "combined_score": combined,
+        "weighted_f1": weighted_f1,
         "n_defined_auc": len(defined_aucs),
+        "n_defined_pr_auc": len(defined_prs),
         "undefined_auc_classes": [str(c) for c, v in auc.items() if v is None],
         "auc": auc,
-        "macro_f1": float(np.mean(list(f1.values()))) if f1 else None,
+        "pr_auc": pr_auc,
+        "macro_f1": float(np.mean(official_f1)) if official_f1 else None,
         "macro_precision": float(np.mean(list(precision.values()))) if precision else None,
         "macro_recall": float(np.mean(list(recall.values()))) if recall else None,
         "f1": f1,
@@ -2123,8 +2164,10 @@ class Trainer:
         y_true = np.stack(all_labels)
         valid_mask = np.stack(all_masks)
 
+        exclude_ids = (int(self.cfg["data"].get("no_finding_id", 10)),)
         metrics = compute_metrics(
-            y_true, y_prob, self.class_ids, threshold=self.threshold, valid_mask=valid_mask
+            y_true, y_prob, self.class_ids, threshold=self.threshold,
+            valid_mask=valid_mask, exclude_ids=exclude_ids,
         )
         metrics["loss"] = total_loss / max(len(loader.dataset), 1)
         metrics["n_studies"] = len(study_ids)
@@ -2192,7 +2235,11 @@ class Trainer:
                         "train_seconds": train_stats["seconds"],
                         "images_per_s": train_stats["images_per_s"],
                         "val_loss": None,
+                        "score": None,
+                        "combined": None,
                         "macro_auc": None,
+                        "macro_pr_auc": None,
+                        "weighted_f1": None,
                         "macro_auc_raw": None,
                         "macro_auc_ema": None,
                         "weights": "ema-final" if self.ema_state is not None else "raw-final",
@@ -2212,13 +2259,13 @@ class Trainer:
                 continue
 
             eval_out = self.evaluate()
-            raw_score = eval_out["metrics"]["macro_auc"]
+            raw_score = eval_out["metrics"]["combined_score"]
             ema_score: Optional[float] = None
             ema_active = False
             if self.ema_state is not None:
                 self._apply_ema()
                 ema_out = self.evaluate()
-                ema_score = ema_out["metrics"]["macro_auc"]
+                ema_score = ema_out["metrics"]["combined_score"]
                 if ema_score is not None and (raw_score is None or ema_score > raw_score):
                     eval_out = ema_out  # model still holds the EMA weights
                     ema_active = True
@@ -2226,7 +2273,7 @@ class Trainer:
                     self._restore_raw()
 
             metrics = eval_out["metrics"]
-            score = metrics["macro_auc"]
+            score = metrics["combined_score"] or metrics["macro_auc"]
             lr = float(self.optimizer.param_groups[0]["lr"])
 
             improved = False
@@ -2246,7 +2293,11 @@ class Trainer:
                 "train_seconds": train_stats["seconds"],
                 "images_per_s": train_stats["images_per_s"],
                 "val_loss": metrics["loss"],
-                "macro_auc": score,
+                "score": score,
+                "combined": metrics["combined_score"],
+                "macro_auc": metrics["macro_auc"],
+                "macro_pr_auc": metrics["macro_pr_auc"],
+                "weighted_f1": metrics["weighted_f1"],
                 "macro_auc_raw": raw_score,
                 "macro_auc_ema": ema_score,
                 "weights": "ema" if ema_active else "raw",
@@ -2265,10 +2316,14 @@ class Trainer:
                     f" (raw {raw_score:.4f} / ema {ema_score:.4f}, "
                     f"keeping {'ema' if ema_active else 'raw'})"
                 )
+            def _fmt(v: Optional[float]) -> str:
+                return f"{v:.4f}" if v is not None else "NA"
+
             self.logger.info(
                 f"epoch {display_epoch}/{self.epochs} done | train {train_stats['loss']:.4f} | "
-                f"val {metrics['loss']:.4f} | macro-AUC {auc_text} | "
-                f"F1 {metrics['macro_f1']:.4f} | lr {lr:.2e} | "
+                f"val {metrics['loss']:.4f} | score {auc_text} | "
+                f"AUC {_fmt(metrics['macro_auc'])} | PR-AUC {_fmt(metrics['macro_pr_auc'])} | "
+                f"wF1 {_fmt(metrics['weighted_f1'])} | lr {lr:.2e} | "
                 f"{train_stats['seconds']:.0f}s"
                 + (" | best" if improved else "")
             )
