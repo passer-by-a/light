@@ -3,12 +3,12 @@
 
 Examples
 --------
-    python code/train.py --config ../configs/baseline.yaml --pretrained \
+    python code/train/train.py --config ../configs/baseline.yaml --pretrained \
         --normalize-mode imagenet --backbone efficientnet_b0 --batch-size 24 \
         --dropout 0.4 --lr 1e-4 --weight-decay 1e-3 --epochs 15 --patience 5 --seed 42
 
     # resume
-    python code/train.py --config ../configs/baseline.yaml --resume ../experiments/<exp>/checkpoints/last.pth
+    python code/train/train.py --config ../configs/baseline.yaml --resume ../experiments/<exp>/checkpoints/last.pth
 
 Without ``--config`` the config is read from ``<package>/../configs/baseline.yaml``.
 """
@@ -22,7 +22,7 @@ import time
 from pathlib import Path
 from typing import Any, Dict
 
-CODE_DIR = Path(__file__).resolve().parent
+CODE_DIR = Path(__file__).resolve().parents[1]
 if str(CODE_DIR) not in sys.path:
     sys.path.insert(0, str(CODE_DIR))
 
@@ -75,6 +75,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--limit-train", type=int, default=0, help="Debug: limit training images")
     parser.add_argument("--no-amp", action="store_true")
     parser.add_argument("--resume", type=str, default="")
+    parser.add_argument("--init-from", type=str, default="",
+                        help="Initialise model weights only (optimizer/scheduler/EMA/history reset)")
     return parser.parse_args()
 
 
@@ -153,6 +155,8 @@ def main() -> int:
     trainer = Trainer(cfg, exp_dir, logger=logger, train_dataset=train_dataset)
     if args.resume:
         trainer.load_checkpoint(args.resume)
+    if args.init_from:
+        trainer.load_weights_only(args.init_from)
 
     summary = trainer.fit()
 

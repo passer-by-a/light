@@ -40,6 +40,7 @@ class XrayClassifier(nn.Module):
         dropout: float = 0.2,
         num_views: int = 0,
         view_dim: int = 16,
+        img_size: int = 224,
     ) -> None:
         super().__init__()
         if not backbone.startswith("timm:") and backbone not in SUPPORTED_BACKBONES:
@@ -55,7 +56,12 @@ class XrayClassifier(nn.Module):
 
             spec = backbone.split(":", 1)[1]
             # num_classes=0 returns pooled features, matching the torchvision branches.
-            net = timm.create_model(spec, pretrained=bool(pretrained), num_classes=0)
+            # ViT/DINOv2 need the training resolution at construction time so the
+            # positional embedding grid matches the 448px inputs.
+            kwargs = {"pretrained": bool(pretrained), "num_classes": 0}
+            if spec.startswith("vit_"):
+                kwargs["img_size"] = int(img_size)
+            net = timm.create_model(spec, **kwargs)
             feature_dim = net.num_features
         elif backbone.startswith("efficientnet"):
             net = getattr(tvm, backbone)(weights=weights)
@@ -88,6 +94,7 @@ class XrayClassifier(nn.Module):
         self.encoder = net
         self.num_classes = int(num_classes)
         self.pretrained = bool(pretrained)
+        self.img_size = int(img_size)
 
         # Optional view conditioning: a learned view embedding concatenated to
         # the pooled features.
@@ -137,6 +144,7 @@ def build_model(cfg: Dict[str, Any]) -> XrayClassifier:
         dropout=float(train_cfg.get("dropout", 0.2)),
         num_views=num_views,
         view_dim=int(train_cfg.get("view_dim", 16)),
+        img_size=int(cfg["preprocess"].get("image_size", 224)),
     )
 
 
@@ -145,6 +153,7 @@ def model_metadata(model: XrayClassifier) -> Dict[str, Any]:
         "backbone": model.backbone_name,
         "num_classes": model.num_classes,
         "feature_dim": model.feature_dim,
+        "img_size": model.img_size,
         "pretrained": model.pretrained,
         "view_conditioning": model.use_view,
         "num_views": model.num_views,

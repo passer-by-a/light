@@ -32,7 +32,7 @@ from torch.utils.data import DataLoader, Dataset, WeightedRandomSampler
 
 from model import XrayClassifier, build_model, model_metadata
 
-PROJECT_ROOT = Path(__file__).resolve().parents[1]
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
 # Development configs live next to the submission package, not inside it.
 CONFIG_DIR = PROJECT_ROOT.parent / "configs"
 
@@ -833,6 +833,36 @@ def masked_bce_on_probs(
     return loss.sum() / denom
 
 
+def aggregate_study_probs(
+    probs: torch.Tensor,
+    image_mask: Optional[torch.Tensor] = None,
+    mode: str = "mean",
+) -> torch.Tensor:
+    """Aggregate image probabilities into study probabilities.
+
+    ``probs`` is (N, C) for one study or (B, N, C) for a padded study batch.
+    Training, validation and submission use the same mean/max definition.
+    """
+    if probs.dim() == 2:
+        if mode == "max":
+            return probs.max(dim=0).values
+        if mode == "mean":
+            return probs.mean(dim=0)
+        raise ValueError(f"Unknown study aggregation: {mode}")
+    if probs.dim() != 3:
+        raise ValueError(f"Expected 2D or 3D probabilities, got {tuple(probs.shape)}")
+    if mode == "max":
+        if image_mask is not None:
+            probs = probs.masked_fill(image_mask.unsqueeze(-1) <= 0.5, -1.0)
+        return probs.max(dim=1).values
+    if mode == "mean":
+        if image_mask is None:
+            return probs.mean(dim=1)
+        mask = image_mask.unsqueeze(-1).to(probs.dtype)
+        return (probs * mask).sum(dim=1) / mask.sum(dim=1).clamp(min=1.0)
+    raise ValueError(f"Unknown study aggregation: {mode}")
+
+
 def compute_pos_weight(
     labels: np.ndarray,
     masks: Optional[np.ndarray] = None,
@@ -1262,6 +1292,34 @@ class ChestXrayDataset(Dataset):
         self.study_ids = frame["Study_id"].astype(str).tolist()
         self.view_indices = frame["view_index"].astype(int).to_numpy()
 
+        # Optional teacher soft targets for knowledge distillation.  Targets are
+        # stored per study and broadcast to every image of that study.
+        self.soft_labels: Optional[np.ndarray] = None
+        self.soft_valid: Optional[np.ndarray] = None
+        soft_path = (cfg.get("distill") or {}).get("soft_label_path")
+        if soft_path and self.split == "train":
+            soft_file = resolve_path(soft_path)
+            if not soft_file.is_file():
+                raise FileNotFoundError(f"distill soft labels not found: {soft_file}")
+            payload = np.load(soft_file, allow_pickle=True)
+            ids = [str(s) for s in payload["study_ids"]]
+            probs = payload["probs"].astype(np.float32)
+            mapping = {sid: probs[i] for i, sid in enumerate(ids)}
+            self.soft_labels = np.zeros(
+                (len(self.study_ids), self.num_classes), dtype=np.float32
+            )
+            self.soft_valid = np.zeros(len(self.study_ids), dtype=np.float32)
+            for i, sid in enumerate(self.study_ids):
+                target = mapping.get(sid)
+                if target is not None:
+                    self.soft_labels[i] = target
+                    self.soft_valid[i] = 1.0
+            print(
+                f"[distill] {self.split}: {int(self.soft_valid.sum())}/{len(self.soft_valid)} "
+                f"images have teacher soft targets ({soft_file})",
+                flush=True,
+            )
+
         # Optional training-time patient label mix (training split only).
         mix = float((cfg.get("augment") or {}).get("patient_label_mix", 0.0) or 0.0)
         if mix > 0.0 and train and "Subject_id" in frame.columns:
@@ -1471,7 +1529,7 @@ class ChestXrayDataset(Dataset):
 
     def __getitem__(self, index: int) -> Dict[str, torch.Tensor]:
         image = self.transform(self.paths[index])
-        return {
+        item = {
             "image": image,
             "labels": torch.from_numpy(self.labels[index]),
             "valid_mask": torch.from_numpy(self.valid_masks[index]),
@@ -1479,6 +1537,10 @@ class ChestXrayDataset(Dataset):
             "view_index": int(self.view_indices[index]),
             "image_index": int(index),
         }
+        if self.soft_labels is not None:
+            item["soft"] = torch.from_numpy(self.soft_labels[index])
+            item["soft_valid"] = torch.tensor(self.soft_valid[index])
+        return item
 
     # ------------------------------------------------------------------ #
     # Convenience
@@ -1555,7 +1617,7 @@ class StudyDataset(Dataset):
         images = [self.base.transform(self.base.paths[i]) for i in indices]
         first = indices[0]
         frame = self.base.frame.iloc[first]
-        return {
+        item = {
             "images": torch.stack(images, dim=0),                # [n, 3, H, W]
             "labels": torch.from_numpy(self.base.labels[first]),   # [C]
             "valid_mask": torch.from_numpy(self.base.valid_masks[first]),
@@ -1567,6 +1629,10 @@ class StudyDataset(Dataset):
             "n_images": len(indices),
             "image_index": indices,
         }
+        if self.base.soft_labels is not None:
+            item["soft"] = torch.from_numpy(self.base.soft_labels[first])
+            item["soft_valid"] = torch.tensor(self.base.soft_valid[first])
+        return item
 
 
 def collate_study_batch(batch: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
@@ -1587,7 +1653,7 @@ def collate_study_batch(batch: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
         image_mask[i, :n] = 1.0
         view_index[i, :n] = item["view_index"]
 
-    return {
+    out = {
         "images": images,
         "image_mask": image_mask,
         "view_index": view_index,
@@ -1598,6 +1664,10 @@ def collate_study_batch(batch: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
         "n_images": torch.tensor([item["n_images"] for item in batch], dtype=torch.long),
         "image_index": [list(item["image_index"]) for item in batch],
     }
+    if all("soft" in item for item in batch):
+        out["soft"] = torch.stack([item["soft"] for item in batch])
+        out["soft_valid"] = torch.stack([item["soft_valid"] for item in batch])
+    return out
 
 
 def build_study_dataloader(
@@ -1812,6 +1882,14 @@ class Trainer:
         if train_dataset is None:
             train_dataset = ChestXrayDataset(cfg, self.train_split, train=True)
         self.train_dataset = train_dataset
+        # Knowledge distillation: teacher soft targets are stored per study and
+        # broadcast to every image by ChestXrayDataset.
+        self.distill_cfg = cfg.get("distill") or {}
+        self.distill_alpha = float(self.distill_cfg.get("alpha", 0.0) or 0.0)
+        self.distill_enabled = bool(
+            self.distill_alpha > 0.0
+            and getattr(self.train_dataset, "soft_labels", None) is not None
+        )
         # Study-level training: one item holds all images of a study.
         self.study_level = bool((cfg.get("loss") or {}).get("study_level", False))
         if self.study_level:
@@ -1858,16 +1936,35 @@ class Trainer:
             self.train_dataset.valid_masks,
             device=self.device,
         )
-        self.study_label_smoothing = float((cfg.get("loss") or {}).get("label_smoothing", 0.0))
-        self.optimizer = torch.optim.AdamW(
-            self.model.parameters(),
-            lr=float(self.train_cfg.get("lr", 1e-3)),
-            weight_decay=float(self.train_cfg.get("weight_decay", 1e-4)),
-        )
+        base_lr = float(self.train_cfg.get("lr", 1e-3))
+        backbone_lr = float(self.train_cfg.get("backbone_lr", base_lr))
+        head_lr = float(self.train_cfg.get("head_lr", base_lr))
+        weight_decay = float(self.train_cfg.get("weight_decay", 1e-4))
+        if backbone_lr != base_lr or head_lr != base_lr:
+            # Fine-tuning a large pretrained ViT: keep the backbone at a lower
+            # LR than the freshly initialised 10-class head.
+            backbone_params = [
+                p for n, p in self.model.named_parameters() if n.startswith("encoder.")
+            ]
+            head_params = [
+                p for n, p in self.model.named_parameters() if not n.startswith("encoder.")
+            ]
+            groups = []
+            if backbone_params:
+                groups.append({"params": backbone_params, "lr": backbone_lr})
+            if head_params:
+                groups.append({"params": head_params, "lr": head_lr})
+            self.optimizer = torch.optim.AdamW(
+                groups, lr=base_lr, weight_decay=weight_decay
+            )
+        else:
+            self.optimizer = torch.optim.AdamW(
+                self.model.parameters(), lr=base_lr, weight_decay=weight_decay
+            )
         self.scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
             self.optimizer,
             T_max=max(1, self.epochs),
-            eta_min=float(self.train_cfg.get("lr", 1e-3))
+            eta_min=min(backbone_lr, head_lr)
             * float(self.train_cfg.get("min_lr_ratio", 0.01)),
         )
         self.scaler = torch.amp.GradScaler("cuda", enabled=self.amp)
@@ -1917,6 +2014,10 @@ class Trainer:
             f" | study_level={self.study_level}"
         )
         self.logger.info(
+            f"distillation   : alpha={self.distill_alpha:.2f} "
+            f"| enabled={self.distill_enabled}"
+        )
+        self.logger.info(
             f"sampler        : "
             f"{str((cfg.get('dataloader') or {}).get('sampler') or 'random')}"
         )
@@ -1944,6 +2045,36 @@ class Trainer:
         torch.save(self._state_dict(), path)
         if is_best:
             torch.save(self._state_dict(), self.ckpt_dir / "best.pth")
+
+    def load_weights_only(self, path: str | Path) -> None:
+        """Initialise the model from another checkpoint without restoring the
+        optimiser, scheduler, epoch counter, EMA or early-stopping state.
+
+        Used for 448 -> 320 fine-tuning/distillation: the architecture is the
+        same DenseNet-169, only the input resolution changes.
+        """
+        path = resolve_path(path)
+        checkpoint = torch.load(path, map_location=self.device, weights_only=False)
+        state = checkpoint.get("model", checkpoint)
+        state = {
+            key: (value.float() if torch.is_tensor(value) and value.is_floating_point() else value)
+            for key, value in state.items()
+        }
+        self.model.load_state_dict(state, strict=True)
+        if self.ema_state is not None:
+            self.ema_state = {
+                key: value.detach().clone()
+                for key, value in self.model.state_dict().items()
+            }
+        self.start_epoch = 0
+        self.best_score = None
+        self.best_epoch = -1
+        self.bad_epochs = 0
+        self.history = []
+        self.logger.info(
+            f"initialised weights from {path} "
+            f"(optimizer/scheduler/EMA/early-stop state reset)"
+        )
 
     def load_checkpoint(self, path: str | Path, load_optimizer: bool = True) -> None:
         path = resolve_path(path)
@@ -2027,11 +2158,18 @@ class Trainer:
         pooled = probs.new_zeros(b * n, self.num_classes)
         pooled[valid] = probs
         pooled = pooled.view(b, n, self.num_classes)
-        counts = image_mask.sum(dim=1).clamp(min=1.0).view(b, 1)
-        pooled = pooled.sum(dim=1) / counts
-        loss = masked_bce_on_probs(
-            pooled, labels, masks, label_smoothing=self.study_label_smoothing
+        pooled = aggregate_study_probs(pooled, image_mask, "mean")
+        # 配置的 criterion（BCE/ASL/...）统一作用在 study 概率的 logit 上,
+        # 与验证/提交的 mean 聚合保持一致。
+        loss = self.criterion(
+            torch.logit(pooled.clamp(1e-6, 1.0 - 1e-6)), labels, masks
         )
+        if self.distill_enabled and "soft" in batch:
+            soft = batch["soft"].to(self.device, non_blocking=True)
+            soft_valid = batch["soft_valid"].to(self.device, non_blocking=True)
+            soft_mask = masks * soft_valid.unsqueeze(1)
+            loss_soft = masked_bce_on_probs(pooled, soft, soft_mask, 0.0)
+            loss = (1.0 - self.distill_alpha) * loss + self.distill_alpha * loss_soft
         return loss, b
 
     def train_epoch(self, epoch: int) -> Dict[str, float]:
@@ -2062,6 +2200,17 @@ class Trainer:
                 with torch.amp.autocast("cuda", enabled=self.amp):
                     logits = self.model(images, views)
                     loss = self.criterion(logits, labels, masks)
+                if self.distill_enabled and "soft" in batch:
+                    soft = batch["soft"].to(self.device, non_blocking=True)
+                    soft_valid = batch["soft_valid"].to(self.device, non_blocking=True)
+                    soft_mask = masks * soft_valid.unsqueeze(1)
+                    loss_soft = masked_bce_on_probs(
+                        torch.sigmoid(logits.float()), soft, soft_mask, 0.0
+                    )
+                    loss = (
+                        (1.0 - self.distill_alpha) * loss
+                        + self.distill_alpha * loss_soft
+                    )
                 units = int(images.shape[0])
 
             if not torch.isfinite(loss):
@@ -2148,10 +2297,9 @@ class Trainer:
             for i in range(b):
                 count = int(batch["n_images"][i])
                 study_probs = probs[i, :count]
-                if self.eval_fusion == "max":
-                    aggregated = study_probs.max(dim=0).values
-                else:
-                    aggregated = study_probs.mean(dim=0)
+                aggregated = aggregate_study_probs(
+                    study_probs, mode=self.eval_fusion
+                )
                 all_probs.append(aggregated.cpu().numpy())
                 all_labels.append(labels[i].cpu().numpy())
                 all_masks.append(masks[i].cpu().numpy())

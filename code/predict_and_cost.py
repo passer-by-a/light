@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 predict_and_cost.py —— 决赛官方优化模板（人工智能·决赛）
-【提交版本】选手代码区为 6 成员集成, 权重位于包内 model/ 目录。
+【提交版本】选手代码区为 3 成员集成, 权重位于包内 model/ 目录。
 
 接口约定:
     python code/predict_and_cost.py \
@@ -91,7 +91,7 @@ _STD = np.array([0.229, 0.224, 0.225], dtype=np.float32)
 
 
 class EnsembleModel(nn.Module):
-    """Six frozen members that share one 320px preprocessing pipeline."""
+    """Frozen members that share one 320px preprocessing pipeline."""
 
     def __init__(self, members):
         super().__init__()
